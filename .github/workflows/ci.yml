@@ -5,10 +5,22 @@ on:
     branches: [main, develop]
   pull_request:
 
+# Every job only reads the repository. A job that needs more declares it itself.
+permissions:
+  contents: read
+
+# One run per pull request: a newer push supersedes the run in progress. A push
+# to main or develop gets a group of its own (the run id), so every such run
+# starts at once and finishes, as before.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-syntax:
     name: Lint + syntax check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -18,7 +30,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install lint and test tools
-        run: pip install ruff==0.15.7 pytest
+        run: pip install ruff==0.15.7 pytest==9.1.1
 
       - name: Ruff
         run: |
@@ -30,6 +42,7 @@ jobs:
   smoke-test:
     name: Release isolation + tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: lint-and-syntax
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +54,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements-min.txt pytest
+          pip install -r requirements-min.txt pytest==9.1.1
 
       - name: Pre-release isolation scan
         run: python scripts/prerelease_scan.py --strict
@@ -56,6 +69,7 @@ jobs:
   clean-clone-acceptance:
     name: Clean clone (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     needs: lint-and-syntax
     strategy:
       fail-fast: false
@@ -70,7 +84,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install minimal runtime
-        run: pip install -r requirements-min.txt pytest
+        run: pip install -r requirements-min.txt pytest==9.1.1
 
       - name: Installed Codex Hook wiring
         run: >-
@@ -169,6 +183,7 @@ jobs:
   secrets-scan:
     name: Secrets smoke scan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Grep for obvious secrets
