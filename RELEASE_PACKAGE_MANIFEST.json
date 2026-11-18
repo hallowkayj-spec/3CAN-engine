@@ -4,6 +4,7 @@
   "release_line": "v0.2-error-knowledge",
   "required_paths": [
     ".agents/plugins/marketplace.json",
+    ".codex/task-hooks/delivery-change.example.json",
     ".env.example",
     ".gitattributes",
     ".gitignore",
@@ -113,6 +114,7 @@
     "neural-memory/tests/conftest.py",
     "neural-memory/tests/test_codex_error_lifecycle.py",
     "neural-memory/tests/test_codex_convergence_hook.py",
+    "neural-memory/tests/test_delivery_change_task_hook.py",
     "neural-memory/tests/test_codex_runtimehook.py",
     "neural-memory/tests/test_runtimehook_plugin.py",
     "neural-memory/tests/test_runtimehook_checkpoints.py",

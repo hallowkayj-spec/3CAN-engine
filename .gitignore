@@ -32,6 +32,15 @@ neural-memory/.3can-locks/
 examples/codex-cli-project-kit/data/_3can_pending_writeback/
 examples/codex-cli-project-kit/data/_3can_runtime/
 examples/codex-cli-project-kit/test-results/3can/
+# Local delivery gate for changes to this repository. The Task Hook example
+# under .codex/task-hooks/ is versioned; the per-run selector, a per-Change
+# copy (*.local.json), receipts and RuntimeHook state are not.
+.codex/convergence.json
+.codex/task-hooks/*.local.json
+.codex/runtimehook/
+test-results/3can/
+# Local working evidence of a session. Never part of a Change.
+/output/
 proxy_state.json
 # Sentinel (never commit)
 3can-gate-bootstrap
