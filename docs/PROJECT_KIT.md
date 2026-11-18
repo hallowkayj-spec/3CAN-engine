@@ -234,6 +234,25 @@ Strict mode also fails if runtime graph artifacts such as node JSON, SQLite
 ledgers, embeddings, activity logs, or agent state are present inside the
 release package.
 
+In a working checkout that holds untracked local evidence, add `--tracked-only`
+to scan what a commit would publish:
+
+```powershell
+python scripts\prerelease_scan.py --strict --tracked-only
+```
+
+Stage the change first. The mode writes the staged content of every tracked
+file, exactly as Git stores it, to a temporary directory and runs the complete
+scan there, so it judges what `git commit` would record. Untracked local
+evidence is out of scope, and so is anything that is not staged. Index flags and
+checkout conversions (line endings, encodings, filters) do not influence it. It
+refuses to run outside a Git checkout, when the root holds no tracked file, when
+a tracked file has unstaged changes, for an unmerged path, and for two tracked
+names that differ only in case. It reads the index, not the history: a finding
+in an earlier commit of the same change stays in that commit. It does not
+replace the full-tree scan before a directory is copied or published; CI and
+the release builder keep using the full scan.
+
 ## Build the Public Release Archive
 
 Maintainers build from one clean, exact Git commit. The builder uses

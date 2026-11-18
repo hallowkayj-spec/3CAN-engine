@@ -4,6 +4,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,207 @@ def test_public_scanner_detects_generic_user_profile_paths_without_self_exemptio
     assert "fixture.txt:1" in rebinding[0]
     source = SCANNER_PATH.read_text(encoding="utf-8")
     assert "rel_posix ==" not in source
+
+
+PROFILE_PATH = "C:" + "/Users/example/evidence.txt"
+STALE_LICENSE = "PolyForm " + "Shield is the old license"
+
+
+def _tracked_only_fixture(root: Path) -> Path:
+    """One staged source file beside untracked local evidence, as in a working checkout."""
+    _git(root, "init", "-q")
+    tracked = root / "src" / "module.py"
+    tracked.parent.mkdir()
+    tracked.write_text("VALUE = 1\n", encoding="utf-8")
+    run_dir = root / "output" / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "receipt.json").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    (run_dir / "history.md").write_text(STALE_LICENSE + "\n", encoding="utf-8")
+    (run_dir / "tool.py").write_text("import numpy as np\nDATA = np.load('cache.npz')\n", encoding="utf-8")
+    runtime = root / "graph" / "nodes" / "PRIVATE-node.json"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text("{}", encoding="utf-8")
+    _git(root, "add", "src/module.py")
+    return tracked
+
+
+def _scan_command(root: Path, *flags: str) -> subprocess.CompletedProcess[str]:
+    # The ceiling keeps Git from adopting a checkout that happens to contain the test directory.
+    return subprocess.run(
+        [sys.executable, str(SCANNER_PATH), str(root), "--strict", *flags],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)},
+    )
+
+
+LOCAL_ONLY_FINDINGS = [
+    "output/run/receipt.json:1",  # portability: a local profile path
+    "graph/nodes/PRIVATE-node.json",  # runtime graph artifact
+    "output/run/history.md:1",  # superseded license wording
+    "output/run/tool.py",  # unreviewed numpy.load consumer
+]
+
+
+def test_tracked_only_scan_ignores_untracked_local_evidence(tmp_path: Path) -> None:
+    """The same checkout, scanned both ways: only the mode decides what is reported."""
+    _tracked_only_fixture(tmp_path)
+
+    full = _scan_command(tmp_path)
+    tracked_only = _scan_command(tmp_path, "--tracked-only")
+
+    assert all(item in full.stdout for item in LOCAL_ONLY_FINDINGS), full.stdout
+    assert not any(item in tracked_only.stdout for item in LOCAL_ONLY_FINDINGS), tracked_only.stdout
+    # The fixture is not a release package, so the package-level checks fail both runs.
+    assert "package manifest findings" in tracked_only.stdout and tracked_only.returncode == 1
+    assert not list(tmp_path.rglob("3can-index-scan-*"))  # the export never lands in the checkout
+
+
+def test_tracked_only_scan_reports_every_kind_of_staged_finding(tmp_path: Path) -> None:
+    tracked = _tracked_only_fixture(tmp_path)
+    tracked.write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    (tmp_path / "src" / "notes.md").write_text(STALE_LICENSE + "\n", encoding="utf-8")
+    (tmp_path / "src" / "loader.py").write_text("import numpy as np\nDATA = np.load('cache.npz')\n", encoding="utf-8")
+    _git(tmp_path, "add", "src")
+    _git(tmp_path, "add", "-f", "graph/nodes/PRIVATE-node.json")
+
+    reported = _scan_command(tmp_path, "--tracked-only").stdout
+
+    assert all(
+        item in reported
+        for item in ("src/module.py:1", "src/notes.md:1", "src/loader.py", "graph/nodes/PRIVATE-node.json")
+    ), reported
+    assert not any(item in reported for item in LOCAL_ONLY_FINDINGS[:1] + LOCAL_ONLY_FINDINGS[2:])
+
+
+def test_tracked_only_scan_reads_staged_content_whatever_the_working_copy_says(tmp_path: Path) -> None:
+    """Index flags and checkout filters change what a working copy shows, never what a commit publishes."""
+    _tracked_only_fixture(tmp_path)
+    src = tmp_path / "src"
+    # Hidden from Git by an index flag, then cleaned in the working copy.
+    (src / "hidden.py").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    # Absent from the working copy altogether.
+    (src / "sparse.py").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    # Rewritten on every checkout by a locally configured filter.
+    (src / "filtered.cfg").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    (tmp_path / ".gitattributes").write_text("*.cfg filter=rewrite\n", encoding="utf-8")
+    _git(tmp_path, "config", "filter.rewrite.smudge", "git --version")
+    _git(tmp_path, "add", ".gitattributes", "src")
+    _git(tmp_path, "update-index", "--assume-unchanged", "src/hidden.py")
+    _git(tmp_path, "update-index", "--skip-worktree", "src/sparse.py")
+    (src / "hidden.py").write_text("VALUE = None\n", encoding="utf-8")
+    (src / "sparse.py").unlink()
+
+    reported = _scan_command(tmp_path, "--tracked-only")
+
+    assert "unstaged" not in reported.stdout  # Git itself sees no difference
+    assert all(
+        f"src/{name}:1" in reported.stdout for name in ("hidden.py", "sparse.py", "filtered.cfg")
+    ), reported.stdout
+
+
+def test_tracked_only_scan_refuses_unstaged_changes_to_tracked_files(tmp_path: Path) -> None:
+    tracked = _tracked_only_fixture(tmp_path)
+    commit = ("-c", "user.email=scan@example.invalid", "-c", "user.name=Scan Test", "commit", "-qm")
+    staged_then_edited = tmp_path / "src" / "settings.py"
+    staged_then_edited.write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    staged_then_deleted = tmp_path / "src" / "notes.txt"
+    staged_then_deleted.write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    _git(tmp_path, "add", "src")
+    staged_then_edited.write_text("VALUE = None\n", encoding="utf-8")
+    staged_then_deleted.unlink()
+
+    refused = _scan_command(tmp_path, "--tracked-only")
+
+    assert refused.returncode == 1 and "have unstaged changes" in refused.stdout
+    assert "src/settings.py" in refused.stdout and "src/notes.txt" in refused.stdout
+    assert "src/module.py" not in refused.stdout
+    assert "findings" not in refused.stdout  # nothing was scanned
+
+    # Committed with the finding, cleaned in the working copy only: HEAD still publishes it.
+    _git(tmp_path, "checkout", "--", "src")
+    _git(tmp_path, *commit, "with the finding")
+    staged_then_edited.write_text("VALUE = None\n", encoding="utf-8")
+    assert "have unstaged changes" in _scan_command(tmp_path, "--tracked-only").stdout
+
+    # Staged: one content again, and the scan runs.
+    staged_then_deleted.unlink()
+    _git(tmp_path, "add", "-A", "src")
+    resolved = _scan_command(tmp_path, "--tracked-only")
+    assert "unstaged" not in resolved.stdout and "src/settings.py:1" not in resolved.stdout
+    assert tracked.read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_tracked_only_scan_fails_closed_without_a_usable_index(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    no_git = _scan_command(outside, "--tracked-only")
+    assert no_git.returncode == 1
+    assert "tracked-only scan requires a readable Git checkout" in no_git.stdout
+
+    # An untracked directory inside another checkout lists nothing; that is not a clean scan.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    _tracked_only_fixture(checkout)
+    nested = checkout / "output" / "run"
+    empty = subprocess.run(
+        [sys.executable, str(SCANNER_PATH), str(nested), "--strict", "--tracked-only"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)},
+    )
+    assert empty.returncode == 1
+    assert "found no Git-tracked files below the root" in empty.stdout
+
+    both = _scan_command(checkout, "--tracked-only", "--extracted-package")
+    assert both.returncode == 2 and "--extracted-package" in both.stderr
+
+    # Two tracked names that a case-insensitive file system would merge into one file.
+    blob = subprocess.run(
+        ["git", "-C", str(checkout), "rev-parse", ":src/module.py"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    _git(checkout, "update-index", "--add", "--cacheinfo", f"100644,{blob},src/MODULE.py")
+    _git(checkout, "update-index", "--skip-worktree", "src/MODULE.py")
+    collision = _scan_command(checkout, "--tracked-only")
+    assert collision.returncode == 1 and "differ only in case" in collision.stdout
+    _git(checkout, "update-index", "--force-remove", "src/MODULE.py")
+
+    # A conflict in progress has no single staged content.
+    subprocess.run(
+        ["git", "-C", str(checkout), "update-index", "--index-info"],
+        input=f"100644 {blob} 1\tsrc/merge.py\n100644 {blob} 2\tsrc/merge.py\n".encode("ascii"),
+        capture_output=True, check=True,
+    )
+    unmerged = _scan_command(checkout, "--tracked-only")
+    assert unmerged.returncode == 1 and "clean" not in unmerged.stdout
+    assert "unmerged path" in unmerged.stdout or "unstaged changes" in unmerged.stdout
+
+
+def test_tracked_only_scan_of_a_subdirectory_covers_that_subdirectory_only(tmp_path: Path) -> None:
+    _tracked_only_fixture(tmp_path)
+    (tmp_path / "top.py").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    (tmp_path / "src" / "inner.py").write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    _git(tmp_path, "add", "top.py", "src/inner.py")
+
+    result = subprocess.run(
+        [sys.executable, str(SCANNER_PATH), str(tmp_path / "src"), "--strict", "--tracked-only"],
+        capture_output=True, text=True, check=False,
+        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path.parent)},
+    )
+
+    assert "inner.py:1" in result.stdout and "top.py" not in result.stdout, result.stdout
+
+
+def test_tracked_only_scan_reads_a_tracked_name_that_contains_a_backslash(tmp_path: Path) -> None:
+    if os.name == "nt":
+        return  # A backslash separates path components there; such a name cannot exist.
+    _tracked_only_fixture(tmp_path)
+    odd = tmp_path / "odd\\name.py"
+    odd.write_text(PROFILE_PATH + "\n", encoding="utf-8")
+    _git(tmp_path, "add", "--", odd.name)
+
+    assert "odd\\name.py:1" in _scan_command(tmp_path, "--tracked-only").stdout
 
 
 def test_manifest_rejects_missing_duplicate_and_escaping_paths(tmp_path: Path) -> None:
