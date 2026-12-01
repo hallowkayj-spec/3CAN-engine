@@ -166,8 +166,10 @@ distinct IDs, same ID in different tenants/namespaces, replay after update and
 fresh-process reopen, conflicting concurrent updates, same-request concurrency,
 pre-save and post-commit failures, method integrity/version/grants/withdrawal,
 cold restore, invalid credentials and closed HTTP/WebSocket exits.
-These tests do not deploy, open a real port, access shared services, import
-customer data or certify the existing business gateway's authentication.
+These tests do not deploy, access shared services, import customer data or
+certify the existing business gateway's authentication. The HTTP delivery test
+below opens OS-assigned loopback ports in isolated native child processes;
+the other focused cases use in-process requests.
 
 Before adoption the business owner still needs to implement the above client
 agreement, run its own ordinary-customer isolation tests, recheck private TLS
