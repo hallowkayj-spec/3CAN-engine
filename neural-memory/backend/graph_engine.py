@@ -1628,6 +1628,9 @@ class GraphEngine:
             and str(expected_updated_at) != str(node.updated_at)
         ):
             raise ValueError(f"node_version_conflict:{node_id}")
+        # Publish a new in-memory snapshot only after the atomic file write.
+        # A failed save must not advance CAS state or caller-visible content.
+        node = node.model_copy(deep=True)
         self._embedding_cache_state = "dirty"
         update_data = req.model_dump(exclude_none=True, exclude_unset=True)
         update_data.pop("expected_updated_at", None)
@@ -1644,6 +1647,7 @@ class GraphEngine:
             else:
                 setattr(node, k, v)
         self._save_node(node)
+        self.nodes[node_id] = node
         self._update_single_embedding(node_id)
         return node.model_copy(deep=True)
 
