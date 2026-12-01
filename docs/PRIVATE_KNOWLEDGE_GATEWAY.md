@@ -172,3 +172,37 @@ customer data or certify the existing business gateway's authentication.
 Before adoption the business owner still needs to implement the above client
 agreement, run its own ordinary-customer isolation tests, recheck private TLS
 and backups on its deployment, and settle commercial distribution rights.
+
+## Executable receiver-delivery milestone
+
+```sh
+python -m pytest neural-memory/tests/test_private_api.py -q
+```
+
+`test_http_delivery_lost_responses_and_restart_confirmation` starts three
+successive native Uvicorn processes on OS-assigned loopback ports, with one
+temporary graph and random synthetic credentials. It uses the production
+factory and persistence unchanged. A test-only ASGI wrapper discards **all HTTP
+response bytes after a successful commit**, so the caller times out. No drop
+header or fault-injection branch is added to the production application.
+
+The scenario creates two similar records in one tenant, performs two successive
+updates on the first record, loses and replays the first update response, then
+reopens the graph in another process. It verifies the original event/request
+IDs and receipts, the current third revision, stale-write and changed-replay
+rejection, and another tenant's independent record with the same external ID.
+It also loses the withdrawal response and confirms its original receipt after
+another restart; replaying the old publication never restores tenant access.
+Each process must exit normally and close its native graph owner.
+
+This proves bounded receiver behavior, not a deployed business sender. The
+sender must reuse its committed event IDs, map a stable business record ID to
+`/v1/events/{id}`, preserve the exact request before sending, and durably
+acknowledge only a verified receipt. Serialize source updates per tenant/record;
+source event sequence and target revision are different values. A new CAS value
+does not authorize sending an obsolete source event. On ambiguous failure replay
+the original request unchanged; a historical replay receipt is not current state.
+Keep delivery progress in the business owner's existing execution/storage
+mechanism, not a new 3CAN queue. This test uses plain isolated loopback HTTP;
+remote mTLS, service-credential rotation, resident-volume recovery and actual
+customer access remain separate acceptance surfaces.

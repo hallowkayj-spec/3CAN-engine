@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 
 from fastapi.testclient import TestClient
 import pytest
@@ -292,3 +295,160 @@ print('FRESH_PROCESS_READ_REPLAY_AND_CLOSE_OK')
                          text=True, encoding="utf-8", capture_output=True, timeout=30, env=env)
     assert run.returncode == 0, run.stderr
     assert "FRESH_PROCESS_READ_REPLAY_AND_CLOSE_OK" in run.stdout
+
+
+# Fault injection belongs only to this isolated test process. The production
+# factory, storage, routes and HTTP server are otherwise used unchanged.
+_HTTP_CHILD = '''
+import asyncio, json, os, sys, threading
+from pathlib import Path
+import uvicorn
+from private_api import create_app
+root, tag = Path(sys.argv[1]), sys.argv[2]
+app = create_app()
+async def wire(scope, receive, send):
+    drop = dict(scope.get('headers', [])).get(b'x-test-drop-reply')
+    if scope['type'] != 'http' or drop not in (b'update', b'withdraw'):
+        return await app(scope, receive, send)
+    captured = {'body': b''}
+    async def discard(message):
+        if message['type'] == 'http.response.start':
+            captured['status'] = message['status']
+        elif message['type'] == 'http.response.body':
+            captured['body'] += message.get('body', b'')
+    await app(scope, receive, discard)
+    (root / (drop.decode() + '.dropped')).write_text(json.dumps({
+        'status': captured['status'], 'receipt': json.loads(captured['body'])}))
+    # No HTTP response bytes are sent. Wait for the caller's timeout/disconnect.
+    while (await receive())['type'] != 'http.disconnect':
+        await asyncio.sleep(0)
+class Server(uvicorn.Server):
+    async def startup(self, sockets=None):
+        await super().startup(sockets)
+        (root / (tag + '.ready')).write_text(json.dumps({
+            'pid': os.getpid(), 'port': self.servers[0].sockets[0].getsockname()[1]}))
+        # Start the blocking stdin reader after native modules finish loading.
+        threading.Thread(target=stop, daemon=True).start()
+server = Server(uvicorn.Config(wire, host='127.0.0.1', port=0, workers=1,
+    proxy_headers=False, access_log=False, log_level='error', timeout_graceful_shutdown=2))
+def stop():
+    sys.stdin.buffer.readline()
+    server.should_exit = True
+server.run()
+assert app.state.engine._closed
+(root / (tag + '.closed')).write_text('graph owner closed')
+'''
+
+
+def _child_json(path, process):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        assert process.poll() is None, "isolated HTTP process exited early"
+        try:
+            return json.loads(path.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            time.sleep(0.02)
+    raise AssertionError(f"isolated HTTP process did not produce {path.name}")
+
+
+@contextmanager
+def _private_http_process(api, graph, config, root, tag):
+    env = {**os.environ, "PYTHONPATH": str(Path(api.__file__).parent),
+           "THREECAN_GRAPH_DIR": str(graph), "THREECAN_PRIVATE_CREDENTIALS_FILE": str(config),
+           "THREECAN_EMBEDDING_BACKEND": "hashing", "THREECAN_RERANKER_MODE": "off",
+           "THREECAN_RERANKER_WARMUP": "off", "THREECAN_TOKEN_AUTO_IMPORT": "0",
+           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    with (root / (tag + '.log')).open('wb') as log:
+        process = subprocess.Popen([sys.executable, '-B', '-c', _HTTP_CHILD, str(root), tag],
+            stdin=subprocess.PIPE, stdout=log, stderr=log, env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        try:
+            ready = _child_json(root / (tag + '.ready'), process)
+            assert ready['pid'] == process.pid
+            yield ready['port'], process
+        finally:
+            if process.poll() is None:
+                try:
+                    process.stdin.write(b'\n')
+                    process.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    # Exact child handle only; never discover/kill shared listeners.
+                    process.kill()
+                    process.wait(timeout=5)
+                    raise AssertionError('isolated HTTP process failed clean shutdown')
+            process.stdin.close()
+        assert process.returncode == 0, (root / (tag + '.log')).read_text(errors='replace')
+        assert (root / (tag + '.closed')).read_text() == 'graph owner closed'
+
+
+def test_http_delivery_lost_responses_and_restart_confirmation(lane, tmp_path):
+    api, _, engine, graph, _, credentials, tokens = lane
+    engine.close()
+    config = tmp_path / 'http-credential-digests.json'
+    config.write_text(json.dumps(credentials), encoding='utf-8')
+
+    def request(method, path, body=None, who='a', drop=None):
+        auth = {**headers(tokens, who), 'Content-Type': 'application/json'}
+        if drop:
+            auth['X-Test-Drop-Reply'] = drop
+        connection = HTTPConnection('127.0.0.1', port, timeout=1 if drop else 10)
+        try:
+            connection.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=auth)
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    path = '/v1/events/job-synthetic-001'
+    original = event('evt-synthetic-001', 0, 'Reported')
+    update = event('evt-synthetic-002', 1, 'Investigating')
+    later = event('evt-synthetic-003', 2, 'Awaiting business verification')
+    method_path = '/v1/methods/storefront-design/versions/v1'
+    publication = method()
+    withdrawal = {'request_id': 'withdraw-v1', 'expected_revision': 1}
+    with _private_http_process(api, graph, config, tmp_path, 'first') as (port, process):
+        assert request('GET', '/api/health/live') == (200, {'status': 'live'})
+        status, first = request('PUT', path, original)
+        assert status == 200 and first['revision'] == 1
+        assert request('PUT', '/v1/events/job-synthetic-002', original)[0] == 200
+        assert request('GET', path, who='b')[0] == 404
+        assert request('PUT', path, event(summary='Tenant B original'), who='b')[0] == 200
+        with pytest.raises(TimeoutError):
+            request('PUT', path, update, drop='update')
+        dropped = _child_json(tmp_path / 'update.dropped', process)
+        assert dropped['status'] == 200 and dropped['receipt']['revision'] == 2
+        assert request('PUT', path, update) == (200, dropped['receipt'])
+        assert request('PUT', path, {**update, 'summary': 'changed replay'})[0] == 409
+        status, current = request('PUT', path, later)
+        assert status == 200 and current['revision'] == 3
+        assert request('GET', path)[1]['data']['summary'] == later['summary']
+        status, published = request('PUT', method_path, publication, who='publisher')
+        assert status == 200 and request('GET', method_path, who='b')[0] == 404
+
+    with _private_http_process(api, graph, config, tmp_path, 'reopen') as (port, process):
+        assert request('PUT', path, update) == (200, dropped['receipt'])
+        assert request('PUT', path, original) == (200, first)
+        actual = request('GET', path)[1]
+        assert {key: actual[key] for key in current} == current
+        assert actual['data']['summary'] == later['summary']
+        assert request('PUT', path, event('stale-source', 1))[0] == 409
+        assert request('GET', '/v1/events/job-synthetic-002', who='b')[0] == 404
+        assert request('GET', path, who='b')[1]['data']['summary'] == 'Tenant B original'
+        assert request('GET', method_path)[1]['data']['content'] == publication['content']
+        with pytest.raises(TimeoutError):
+            request('POST', method_path + '/withdraw', withdrawal, who='publisher', drop='withdraw')
+        withdrawn = _child_json(tmp_path / 'withdraw.dropped', process)
+        assert withdrawn['status'] == 200 and withdrawn['receipt']['withdrawn'] is True
+        assert request('GET', method_path)[0] == 404
+
+    with _private_http_process(api, graph, config, tmp_path, 'withdrawn-reopen') as (port, _):
+        assert request('POST', method_path + '/withdraw', withdrawal, who='publisher') == (200, withdrawn['receipt'])
+        assert request('PUT', method_path, publication, who='publisher') == (200, published)
+        assert request('GET', method_path)[0] == request('GET', method_path, who='b')[0] == 404
+        retained = request('GET', method_path, who='publisher')[1]
+        assert {key: retained[key] for key in withdrawn['receipt']} == withdrawn['receipt']
+        assert request('GET', path)[1]['revision'] == 3
