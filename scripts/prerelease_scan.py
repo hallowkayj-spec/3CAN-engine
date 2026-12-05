@@ -575,7 +575,7 @@ def scan(root: Path) -> tuple[list[str], list[str]]:
         except OSError as exc:
             rebinding_hits.append(f"{path}: read failed: {exc}")
             continue
-        rel = path.relative_to(root)
+        rel = path.relative_to(root).as_posix()
         for idx, line in enumerate(text.splitlines(), 1):
             for pattern in SECRET_PATTERNS:
                 if pattern.search(line):
