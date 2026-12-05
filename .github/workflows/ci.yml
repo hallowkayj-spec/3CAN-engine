@@ -65,6 +65,15 @@ jobs:
       - name: Error lifecycle and release tests
         run: python -m pytest neural-memory/tests -q
 
+      - name: Retain the tested release and builder receipt
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 3can-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/3can-release/
+          if-no-files-found: error
+          compression-level: 0
+
 
   clean-clone-acceptance:
     name: Clean clone (${{ matrix.os }})
