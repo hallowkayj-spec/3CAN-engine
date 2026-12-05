@@ -62,6 +62,23 @@ jobs:
       - name: Build and scan extracted release archive
         run: python scripts/build_release.py --version v0.2.0-rc.1 --output-dir "$RUNNER_TEMP/3can-release"
 
+      - name: Build exact PR head for isolated QA
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$PR_HEAD"
+          python scripts/build_release.py --version v0.2.0-rc.1 --source-ref "$PR_HEAD" --output-dir "$RUNNER_TEMP/3can-pr"
+
+      - name: Retain PR head package and builder receipt
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 3can-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/3can-pr/
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Error lifecycle and release tests
         run: python -m pytest neural-memory/tests -q
 
