@@ -11,7 +11,7 @@ python -m pytest neural-memory/tests/test_delivery_checkpoint.py::test_complete_
 python -m pytest neural-memory/tests/test_delivery_checkpoint.py -q
 ```
 
-The widget returns 21 for input 7 in QA and on the simulated target. The restored version returns 14. The suite also covers edited candidates, wrong principals, independent review, failed/skipped CI, missing or withdrawn decisions, duplicate observations, bad readbacks and unavailable writeback.
+The widget returns 21 for input 7 in QA and on the simulated target. The restored version returns 14. The suite also covers edited candidates, wrong principals, independent review, failed/skipped CI, missing or withdrawn decisions, duplicate observations, bad readbacks and unavailable writeback. The publisher writeback test uses an isolated on-disk 3CAN graph, interrupts the transport at rollback, then verifies both semantic events by reading the graph file after replay.
 
 ## Who supplies the facts
 

@@ -107,8 +107,10 @@ def workflow(api, policy, sha, event, branch, pr):
     jobs = github(f"{api}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100",
                   pages=True, collection="jobs")
     failed = []
+    outcomes = {}
     for name in policy["required_jobs"]:
         matches = [j for j in jobs if j["name"] == name]
+        outcomes[name] = [{"status": j["status"], "conclusion": j["conclusion"]} for j in matches]
         if len(matches) != 1 or not all(
             j["head_sha"] == sha and j["run_id"] == run["id"] and j["status"] == "completed"
             and j["conclusion"] == "success" for j in matches
@@ -116,7 +118,7 @@ def workflow(api, policy, sha, event, branch, pr):
             failed.append(name)
     return {"passed": run["status"] == "completed" and run["conclusion"] == "success" and not failed,
             "sha": sha, "run": run["id"], "attempt": attempt, "conclusion": run["conclusion"],
-            "unmet_jobs": failed, "ref": run["html_url"]}
+            "unmet_jobs": failed, "jobs": outcomes, "ref": run["html_url"]}
 
 
 def review_for(api, policy, pr):
@@ -351,6 +353,7 @@ def checkpoint(args):
     review = review_for(api, policy, pr)
     change_ok = ci["passed"] and review["passed"] and not pr["draft"]
     report = {"schema": SCHEMA, "repository": repo, "pr": args.pr, "head": head, "ref": pr["html_url"],
+              "draft": pr["draft"], "author": pr["user"]["id"], "base": pr["base"]["ref"],
               "pr_ci": ci, "review": review, "merged": pr["merged"], "admit": False}
     if not pr["merged"] or not args.bundle:
         report["state"] = ("CHANGE_BLOCKED" if not change_ok or (not pr["merged"] and pr["state"] != "open")
@@ -399,7 +402,7 @@ def semantic_writeback(args, report):
                  "result": report["state"], "reference": report["ref"],
                  "summary": json.dumps(summary, sort_keys=True, separators=(",", ":"))}
         return wb.deliver(settings, args.root, binding, event)
-    except (ValueError, OSError, KeyError, TypeError, ImportError, subprocess.SubprocessError):
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RuntimeError, ImportError, subprocess.SubprocessError):
         return {"status": "UNAVAILABLE", "error_code": "WRITEBACK_BINDING_UNAVAILABLE"}
 
 

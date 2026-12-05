@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from test_async_graph_concurrency import graph_runtime  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "examples" / "codex-cli-project-kit" / "scripts"
@@ -407,3 +408,55 @@ def test_optional_writeback_preserves_early_gate_and_exit_code(lane, monkeypatch
     monkeypatch.setitem(sys.modules, "runtimehook_writeback", None)
     code, report = lane.cli("--writeback", "DOC-fixture", "--agent", "dev-fixture", "--workorder", "WO-test")
     assert (code, report["state"], report["writeback"]["status"]) == (0, "RELEASE_CI_BLOCKED", "UNAVAILABLE")
+
+
+def test_publisher_results_persist_and_replay_in_isolated_graph(lane, graph_runtime, monkeypatch):  # noqa: F811
+    module, engine, graph_dir = graph_runtime
+    wb = importlib.import_module("runtimehook_writeback")
+    node = "DOC-fixture"
+    project = {"project_id": "widget", "project_namespace": "widget"}
+    engine.create_node(module.NodeCreate(id=node, name="Widget release", cluster="fixture",
+                       content=module.NodeContent(notes="Prior release.", extra=project)))
+    selector = lane.folder / "selector.json"
+    save(selector, {"engine_root": str(lane.folder / "engine"), "graph_root": str(graph_dir)})
+    settings = {"client_path": str(SCRIPTS / "3can_codex.py"), "selector_path": str(selector),
+                "base_url": "http://127.0.0.1:1"}
+    client = wb._client(settings, lane.root)
+    online = True
+
+    def transport(base, path, *, payload=None, **kwargs):
+        assert base == settings["base_url"]
+        if not online:
+            return False, {"error": "fixture_offline"}
+        if path.startswith("/api/stats"):
+            return True, {"healthy": True, "total_nodes": 1, "readiness": {"production_ready": True},
+                          "runtime_identity": client._expected_runtime_identity(lane.folder / "engine", graph_dir)}
+        if path == "/api/nodes/" + node:
+            return True, engine.nodes[node].model_dump(mode="json")
+        if path == "/api/writeback":
+            keys = ("project_id", "project_namespace", "workspace_id", "workorder_id")
+            updated = engine.session_writeback(payload["changes"], agent_id=payload["agent_id"],
+                                              execution_context={k: payload[k] for k in keys})
+            return True, {"count": len(updated), "updated": updated}
+        pytest.fail(path)
+
+    monkeypatch.setattr(wb, "config", lambda: settings)
+    monkeypatch.setattr(wb, "_client", lambda *args: client)
+    monkeypatch.setattr(client, "_try_json_request", transport)
+    approval = lane.approve()
+    deployed = lane.publish(approval)
+    flags = ("--writeback", node, "--agent", "fixture-publisher", "--workorder", "WO-widget")
+    first = lane.cli("--require", "deployed", *flags)[1]["writeback"]
+    assert first["status"] == "WRITTEN_AND_READBACK_VERIFIED", first
+    assert lane.cli(*flags)[1]["writeback"]["status"] == "ALREADY_RECORDED"
+    lane.publish(approval, rollback_of=deployed)
+    online = False
+    code, report = lane.cli("--require", "rolled-back", *flags)
+    assert (code, report["state"], report["writeback"]["status"]) == (0, "ROLLED_BACK", "UNAVAILABLE")
+    pending = report["writeback"]["event_id"]
+    online = True
+    completed = lane.cli(*flags)[1]["writeback"]
+    assert (completed["status"], completed["event_id"]) == ("WRITTEN_AND_READBACK_VERIFIED", pending)
+    assert lane.cli(*flags)[1]["writeback"]["status"] == "ALREADY_RECORDED"
+    saved = json.loads((graph_dir / ("nodes/" + node + ".json")).read_text(encoding="utf-8"))
+    assert saved["content"]["notes"].count(first["event_id"]) == saved["content"]["notes"].count(pending) == 1
