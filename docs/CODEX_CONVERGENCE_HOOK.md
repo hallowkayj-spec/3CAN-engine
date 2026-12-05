@@ -436,6 +436,66 @@ python scripts\3can_convergence.py record `
   --next-objective "Wait for the scoped Owner decision."
 ```
 
+## Delivery gate of this repository
+
+Changes to this repository use the same engine through one Task Hook,
+`.codex/task-hooks/delivery-change.example.json`. It binds five criteria to
+commands that run offline in a working checkout:
+
+| Criterion | Command | Stage |
+|---|---|---|
+| `diff-hygiene` | `git diff --check <start commit> --`, the whole Change, committed or not | episode, final |
+| `lint` | `python -m ruff check neural-memory examples scripts`, the scope CI uses | episode, final |
+| `publication-boundary` | `python scripts/prerelease_scan.py --strict --tracked-only` | final |
+| `release-contract` | the release manifest test and the public benchmark receipt test | final |
+| `focused-tests` | the tests of the modules the Change touches | final |
+
+The example is inactive. Select it for one Change:
+
+1. Copy it to `.codex/task-hooks/<change-id>.local.json`. Replace three things:
+   the Goal, with the Change identifier and its observable outcome; the
+   placeholder in `diff-check`, with the commit the Change starts from (the
+   merge base with the line it will return to), so that its commits are checked
+   as well as uncommitted edits; and the last argument of `focused-tests`, with
+   the tests of the touched modules. A Change to workflow, release or gate
+   tooling binds the whole of `neural-memory/tests`. An unedited copy cannot
+   converge: the placeholder is not a commit.
+2. Print its digest:
+
+   ```powershell
+   python examples\codex-cli-project-kit\scripts\3can_convergence.py --root . `
+     task-digest --task-hook .codex/task-hooks/<change-id>.local.json
+   ```
+
+3. Copy `examples/codex-cli-project-kit/.codex/convergence.example.json` to
+   `.codex/convergence.json`. Pin that path, revision and digest, choose a
+   unique `run_id`, and record the real activation reference.
+4. Stage the Change (`git add` its files), then run the gate:
+
+   ```powershell
+   python examples\codex-cli-project-kit\scripts\3can_convergence.py --root . `
+     verify --stage final --next-objective "Open the change request."
+   ```
+
+Exit code 0 with `CONVERGED` is local evidence that the Change is ready to
+submit. It is not a CI result, a review or an approval. Any later edit or
+commit makes the receipt stale; run the gate again, and it checks the committed
+Change in the same way. Git ignores the selector, the `.local.json` copy,
+`test-results/3can/` and `output/`, so the gate adds nothing to the Change
+itself.
+
+The commands start `python`. Run the gate from a shell in which `python` is the
+interpreter that has `ruff` and `pytest`; otherwise the criteria fail closed.
+The scan reads the Git index. A file that is not staged is not part of the
+Change, and the scan refuses to run while a tracked file has unstaged edits, so
+that all five criteria judge the same content.
+
+The gate is deliberately narrower than CI. It does not run the full test suite,
+the release build or the clean-clone acceptance; CI remains the authority for
+those. `release-contract` fails when a Change edits a source file that the
+public benchmark receipt pins: regenerate the receipt with the real runners in
+the same Change instead of editing its hashes.
+
 ## Compatibility and scope
 
 `3can.convergence-contract/v1` remains supported for simple project-local

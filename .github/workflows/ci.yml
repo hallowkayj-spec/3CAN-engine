@@ -5,10 +5,22 @@ on:
     branches: [main, develop]
   pull_request:
 
+# Every job only reads the repository. A job that needs more declares it itself.
+permissions:
+  contents: read
+
+# One run per pull request: a newer push supersedes the run in progress. A push
+# to main or develop gets a group of its own (the run id), so every such run
+# starts at once and finishes, as before.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   lint-and-syntax:
     name: Lint + syntax check
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -18,7 +30,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install lint and test tools
-        run: pip install ruff==0.15.7 pytest
+        run: pip install ruff==0.15.7 pytest==9.1.1
 
       - name: Ruff
         run: |
@@ -30,6 +42,7 @@ jobs:
   smoke-test:
     name: Release isolation + tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: lint-and-syntax
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +54,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements-min.txt pytest
+          pip install -r requirements-min.txt pytest==9.1.1
 
       - name: Pre-release isolation scan
         run: python scripts/prerelease_scan.py --strict
@@ -49,13 +62,40 @@ jobs:
       - name: Build and scan extracted release archive
         run: python scripts/build_release.py --version v0.2.0-rc.1 --output-dir "$RUNNER_TEMP/3can-release"
 
+      - name: Build exact PR head for isolated QA
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$PR_HEAD"
+          python scripts/build_release.py --version v0.2.0-rc.1 --source-ref "$PR_HEAD" --output-dir "$RUNNER_TEMP/3can-pr"
+
+      - name: Retain PR head package and builder receipt
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 3can-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/3can-pr/
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Error lifecycle and release tests
         run: python -m pytest neural-memory/tests -q
+
+      - name: Retain the tested release and builder receipt
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 3can-release-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/3can-release/
+          if-no-files-found: error
+          compression-level: 0
 
 
   clean-clone-acceptance:
     name: Clean clone (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     needs: lint-and-syntax
     strategy:
       fail-fast: false
@@ -70,7 +110,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install minimal runtime
-        run: pip install -r requirements-min.txt pytest
+        run: pip install -r requirements-min.txt pytest==9.1.1
 
       - name: Installed Codex Hook wiring
         run: >-
@@ -169,6 +209,7 @@ jobs:
   secrets-scan:
     name: Secrets smoke scan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Grep for obvious secrets

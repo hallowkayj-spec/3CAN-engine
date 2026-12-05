@@ -11,8 +11,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 
@@ -166,6 +168,121 @@ def _git_tracked_files(root: Path) -> tuple[set[str] | None, str | None]:
         if item
     }
     return tracked, None
+
+
+def _export_git_index(root: Path, destination: Path) -> str | None:
+    """Write the staged blob of every file tracked below ``root`` into ``destination``.
+
+    Returns ``None`` on success, or a fail-closed diagnostic. The export is what
+    ``git commit`` would record, byte for byte as Git stores it: the working
+    copy, untracked files, index flags such as assume-unchanged or
+    skip-worktree, and checkout conversions (line endings, working-tree
+    encodings, smudge filters) cannot change it. An unstaged edit to a tracked
+    file is refused instead of being ignored, so that this scan and the checks
+    that read the working copy judge the same content. Git runs with the
+    caller's environment, as a commit would.
+    """
+
+    command = ["git", "-C", str(root)]
+    # Read only: do not refresh the index file as a side effect.
+    environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+
+    def git(*arguments: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run([*command, *arguments], check=False, capture_output=True, env=environment)
+
+    def detail(result: subprocess.CompletedProcess[bytes], fallback: str) -> str:
+        return result.stderr.decode("utf-8", errors="replace").strip() or fallback
+
+    def shown(raw: bytes) -> str:
+        return raw.decode("utf-8", errors="backslashreplace")
+
+    try:
+        staged = git("ls-files", "--cached", "--stage", "-z")
+        if staged.returncode != 0:
+            return "tracked-only scan requires a readable Git checkout: " + detail(staged, "git ls-files failed")
+        if not staged.stdout:
+            # An untracked directory inside another checkout lists no files.
+            # Scanning nothing must not read as a clean result.
+            return "tracked-only scan found no Git-tracked files below the root"
+        unstaged = git("diff", "--name-only", "--relative", "-z")
+        if unstaged.returncode != 0:
+            return "tracked-only scan could not compare the working copy: " + detail(unstaged, "git diff failed")
+        if unstaged.stdout:
+            listed = [shown(item) for item in unstaged.stdout.split(b"\0") if item]
+            lines = "".join(f"\n  {name}" for name in listed[:80])
+            more = f"\n  ... {len(listed) - 80} more" if len(listed) > 80 else ""
+            return (
+                "tracked-only scan reads the Git index, and these tracked files have unstaged changes:"
+                f"{lines}{more}\n[pre-release scan] stage or restore them, then scan again"
+            )
+
+        base = destination.resolve()
+        entries: list[tuple[bytes, Path]] = []
+        seen: set[str] = set()
+        for record in staged.stdout.split(b"\0"):
+            if not record:
+                continue
+            meta, _, raw_path = record.partition(b"\t")
+            mode, blob, stage = meta.split()
+            if stage != b"0":
+                return f"tracked-only scan cannot read an unmerged path: {shown(raw_path)}"
+            if mode == b"160000":
+                continue  # a submodule pointer: its content belongs to another repository
+            name = raw_path.decode("utf-8", errors="surrogateescape")
+            target = destination / name
+            try:
+                target.resolve().relative_to(base)
+            except ValueError:
+                return f"tracked-only scan refuses a tracked path that leaves the export: {shown(raw_path)}"
+            if name.casefold() in seen:
+                # Two such files become one on a case-insensitive file system.
+                return f"tracked-only scan refuses tracked paths that differ only in case: {shown(raw_path)}"
+            seen.add(name.casefold())
+            entries.append((blob, target))
+
+        with tempfile.TemporaryFile() as wanted, tempfile.TemporaryFile() as errors:
+            wanted.write(b"".join(blob + b"\n" for blob, _ in entries))
+            wanted.seek(0)
+            reader = subprocess.Popen(
+                [*command, "cat-file", "--batch"],
+                stdin=wanted,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                env=environment,
+            )
+            assert reader.stdout is not None
+            problem = None
+            try:
+                for blob, target in entries:
+                    header = reader.stdout.readline().split()
+                    if len(header) != 3 or header[0] != blob or header[1] != b"blob":
+                        problem = f"tracked-only scan could not read staged object {shown(blob)}"
+                        break
+                    remaining = int(header[2])
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("wb") as handle:
+                        while remaining:
+                            chunk = reader.stdout.read(min(remaining, 1024 * 1024))
+                            if not chunk:
+                                break
+                            handle.write(chunk)
+                            remaining -= len(chunk)
+                    if remaining or reader.stdout.read(1) != b"\n":
+                        problem = f"tracked-only scan read a truncated staged object {shown(blob)}"
+                        break
+            finally:
+                reader.stdout.close()
+                if problem:
+                    reader.kill()
+                status = reader.wait()
+            if problem is None and status != 0:
+                errors.seek(0)
+                problem = "tracked-only scan could not read the Git index: " + (
+                    errors.read().decode("utf-8", errors="replace").strip() or "git cat-file failed"
+                )
+            return problem
+    except OSError as exc:
+        return f"tracked-only scan could not export the Git index: {exc}"
 
 
 def scan_package_manifest(
@@ -458,7 +575,7 @@ def scan(root: Path) -> tuple[list[str], list[str]]:
         except OSError as exc:
             rebinding_hits.append(f"{path}: read failed: {exc}")
             continue
-        rel = path.relative_to(root)
+        rel = path.relative_to(root).as_posix()
         for idx, line in enumerate(text.splitlines(), 1):
             for pattern in SECRET_PATTERNS:
                 if pattern.search(line):
@@ -480,12 +597,42 @@ def main() -> int:
         action="store_true",
         help="verify manifest completeness without requiring an extracted release to contain .git",
     )
+    parser.add_argument(
+        "--tracked-only",
+        action="store_true",
+        help=(
+            "scan the content of the Git index: what a commit would publish. "
+            "Use before submitting a change from a working checkout that holds "
+            "untracked local evidence. It does not replace the full-tree scan."
+        ),
+    )
     args = parser.parse_args()
+    if args.tracked_only and args.extracted_package:
+        parser.error("--tracked-only reads a Git checkout; --extracted-package is for a directory without one")
 
     root = Path(args.root).resolve()
+    if not args.tracked_only:
+        return _scan_and_report(
+            root,
+            strict=args.strict,
+            verify_git_tracking=not args.extracted_package,
+        )
+    with tempfile.TemporaryDirectory(prefix="3can-index-scan-") as staging:
+        exported = Path(staging) / "index"
+        exported.mkdir()
+        problem = _export_git_index(root, exported)
+        if problem:
+            print(f"[pre-release scan] {problem}")
+            print("[pre-release scan] failed")
+            return 1
+        # The export holds tracked content only and carries no .git of its own.
+        return _scan_and_report(exported, strict=args.strict, verify_git_tracking=False)
+
+
+def _scan_and_report(root: Path, *, strict: bool, verify_git_tracking: bool) -> int:
     manifest_hits = scan_package_manifest(
         root,
-        verify_git_tracking=not args.extracted_package,
+        verify_git_tracking=verify_git_tracking,
     )
     runtime_hits = scan_runtime_artifacts(root)
     license_hits = scan_license_policy(root)
@@ -543,7 +690,7 @@ def main() -> int:
         or benchmark_privacy_hits
         or numpy_load_hits
         or secret_hits
-        or (args.strict and rebinding_hits)
+        or (strict and rebinding_hits)
     ):
         print("[pre-release scan] failed")
         return 1

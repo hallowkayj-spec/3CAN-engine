@@ -1,0 +1,154 @@
+{
+  "schema": "3can.task-hook/v1",
+  "task_family": "delivery-change",
+  "status": "EPHEMERAL_ACTIVE",
+  "lifecycle": "one_off",
+  "revision": "v1",
+  "parent_revision": null,
+  "goal": "Replace this with the Change identifier and the exact observable outcome of the Change.",
+  "applicability": "One Change in this repository, selected explicitly before it is submitted. A CONVERGED receipt is local evidence that the Change is ready to submit.",
+  "candidate": {
+    "provider": {
+      "type": "workspace"
+    }
+  },
+  "acceptance": [
+    {
+      "id": "diff-hygiene",
+      "text": "From the commit the Change starts from to the working copy, the Change introduces no whitespace errors and no conflict markers. Replace the placeholder in diff-check with that commit.",
+      "oracle_ids": [
+        "diff-check"
+      ]
+    },
+    {
+      "id": "lint",
+      "text": "The lint scope that CI uses reports no errors.",
+      "oracle_ids": [
+        "ruff-ci-scope"
+      ]
+    },
+    {
+      "id": "publication-boundary",
+      "text": "The content of the Git index, which is what a commit would publish, passes the strict release boundary scan.",
+      "oracle_ids": [
+        "strict-scan-tracked"
+      ]
+    },
+    {
+      "id": "release-contract",
+      "text": "Every required release path is present and tracked, and each source file pinned by the public benchmark receipt still matches it.",
+      "oracle_ids": [
+        "release-contract-tests"
+      ]
+    },
+    {
+      "id": "focused-tests",
+      "text": "The tests of the modules this Change touches pass. Replace the test target; a Change to workflow, release or gate tooling binds the whole of neural-memory/tests.",
+      "oracle_ids": [
+        "focused-tests"
+      ]
+    }
+  ],
+  "oracles": [
+    {
+      "id": "diff-check",
+      "type": "command",
+      "kind": "DETERMINISTIC",
+      "version": "v1",
+      "argv": [
+        "git",
+        "diff",
+        "--check",
+        "REPLACE-WITH-THE-COMMIT-THE-CHANGE-STARTS-FROM",
+        "--"
+      ],
+      "stages": [
+        "episode",
+        "final"
+      ],
+      "timeout_seconds": 30
+    },
+    {
+      "id": "ruff-ci-scope",
+      "type": "command",
+      "kind": "DETERMINISTIC",
+      "version": "v1",
+      "argv": [
+        "python",
+        "-m",
+        "ruff",
+        "check",
+        "neural-memory",
+        "examples",
+        "scripts"
+      ],
+      "stages": [
+        "episode",
+        "final"
+      ],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "strict-scan-tracked",
+      "type": "command",
+      "kind": "DETERMINISTIC",
+      "version": "v1",
+      "argv": [
+        "python",
+        "scripts/prerelease_scan.py",
+        "--strict",
+        "--tracked-only"
+      ],
+      "stages": [
+        "final"
+      ],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "release-contract-tests",
+      "type": "command",
+      "kind": "DETERMINISTIC",
+      "version": "v1",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "neural-memory/tests/test_release_package_manifest.py::test_real_release_package_manifest_is_complete",
+        "neural-memory/tests/test_release_package_manifest.py::test_public_benchmark_fixtures_are_synthetic_and_private_graph_free"
+      ],
+      "stages": [
+        "final"
+      ],
+      "timeout_seconds": 120
+    },
+    {
+      "id": "focused-tests",
+      "type": "command",
+      "kind": "DETERMINISTIC",
+      "version": "v1",
+      "argv": [
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "neural-memory/tests/test_owner_intent.py"
+      ],
+      "stages": [
+        "final"
+      ],
+      "timeout_seconds": 600
+    }
+  ],
+  "invariants": [
+    "Evidence must target the active task revision and current candidate.",
+    "A CONVERGED receipt is not a CI result, a review or an approval. CI, review, release approval, merge, deployment and 3CAN writeback remain separate gates."
+  ],
+  "mutable_bindings": [],
+  "fallback_policy": "explicit_only",
+  "allowed_fallback_ids": []
+}

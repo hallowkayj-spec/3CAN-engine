@@ -1,0 +1,27 @@
+{
+  "schema": "3can.delivery/v1",
+  "repository": "example/widget",
+  "base_branch": "main",
+  "evidence_branch": "delivery-records",
+  "environment": "preview",
+  "qa_environment": "qa",
+  "workflow": "ci.yml",
+  "required_jobs": [
+    "Lint + syntax check",
+    "Release isolation + tests",
+    "Clean clone (ubuntu-latest)",
+    "Clean clone (windows-latest)",
+    "Secrets smoke scan"
+  ],
+  "reviewers": [
+    12001
+  ],
+  "publishers": [
+    14001
+  ],
+  "principals": {
+    "qa": "qa@example.invalid",
+    "uat": "acceptance-owner@example.invalid",
+    "release": "release-owner@example.invalid"
+  }
+}
