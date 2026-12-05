@@ -1,6 +1,6 @@
 # Delivery checkpoint
 
-Project Kit owner: development and release tooling. `scripts/3can_delivery.py` reads one same-repository GitHub pull request and one release built from its actual merge commit. A single release can have different PR-head and merge SHAs. The report identifies both and the CI that ran on each. Python 3.11+, Git with SSH signature verification, OpenSSH and GitHub CLI are required. The checkpoint performs read-only GitHub requests. Only an explicit writeback changes a project knowledge node.
+Project Kit owner: development and release tooling. `scripts/3can_delivery.py` checks a development worktree, a technical review of one same-repository change, and a release from its actual merge commit. The report identifies the PR head and merge SHA and the CI that ran on each. Local checks use Python 3.11+ and Git. Signed reviews also use OpenSSH. Hosted checks use the GitHub CLI for read-only requests. Only an explicit writeback changes a project knowledge node.
 
 ## Run the example
 
@@ -18,7 +18,7 @@ The widget returns 21 for input 7 in QA and on the simulated target. The restore
 | Source | Operator and credential | Evidence |
 | --- | --- | --- |
 | Development checkpoint | Developer in the Change worktree, local Git and the activated delivery-change task | Final current convergence receipt, clean HEAD, receipt digest |
-| PR and review | PR author and a different authorized reviewer with their own GitHub accounts | PR head, actor ID, review ID, current effective review and URL |
+| Technical review | Default team policy uses a listed GitHub reviewer other than the author. An operator can select a local Owner or delegated reviewer holding a trusted SSH signing key | Effective GitHub review of this head, or a signed local decision and report for this project, PR, base and head |
 | CI and build | Repository Actions workflow with its normal read-only job token and artifact service | Latest matching PR run and push run, passing required jobs on the exact SHA, immutable artifact ID and outer digest |
 | E2E | QA signer in an isolated pre-deployment environment | Signed QA record, actual test report for these bytes and configuration |
 | UAT | Named business acceptor using their own signing key | Signed decision, QA revision and UAT evidence |
@@ -29,6 +29,62 @@ The widget returns 21 for input 7 in QA and on the simulated target. The restore
 The operator supplies the executable, policy and SSH allowed-signers file from a trusted control checkout or protected runner-mounted configuration. Keep candidate code, developer-provided policy and PR jobs outside that credential boundary. QA runs candidate code in isolation. The publisher and GitHub reader have distinct credentials. The reader needs repository metadata, contents, PR, Actions and deployments read access. Configure only publisher identities whose deployment-write credential is isolated to the authorized job or Supervisor. The environment lock and target credential remain with the publisher.
 
 Copy `examples/codex-cli-project-kit/.agents/delivery.example.json` into that trusted configuration. Replace all synthetic identities with the repository, workflow, full set of required job names, trusted reviewer/publisher GitHub numeric IDs, target/QA environment names and named SSH principals. Populate the allowed-signers file with each principal and its public key using Git's native format, e.g. `qa@example.invalid ssh-ed25519 <public-key>`. Keep signing keys with their respective people or QA system.
+
+## Offline development and single-maintainer review
+
+Use `python "$D" --root . --require local` for a development receipt. A project that delegates technical review to its Owner or a local reviewer can opt in through an operator-owned policy outside the candidate. The following is a complete local review policy. For hosted use add the same `local_review` object to the full delivery policy. The operator chooses the review source before reading the change.
+
+```json
+{
+  "schema": "3can.delivery/v1",
+  "repository": "example/widget",
+  "base_branch": "main",
+  "local_review": {
+    "project_id": "widget",
+    "project_namespace": "widget",
+    "store": "/trusted/widget-review",
+    "branch": "reviews",
+    "signers": "/trusted/widget-review.allowed_signers",
+    "principal": "review@example.invalid"
+  }
+}
+```
+
+The operator provisions a separate local Git repository with an initialized review branch, the named reviewer's public key in Git's SSH allowed-signers format, and a trusted copy of the reader. Give the developer read access. Only authorized reviewers may update the current evidence ref and reports. Protect this store and policy from ref rewinds, replacement and changes by candidate code. A linked worktree shares Git refs and is unsuitable as the evidence store. A single GitHub account can author the PR and leave a technical comment. The local approval derives its authority from the reviewer's signature and the operator's trust configuration.
+
+With `D=examples/codex-cli-project-kit/scripts/3can_delivery.py`, these commands work offline from a complete clone. The default base is its cached `refs/remotes/origin/<base_branch>`. To select an existing local integration ref explicitly, set `local_review.base_ref` to its full name, for example `refs/heads/main`. A missing base stops the check. The source is the current named branch and commit. The reader rechecks both refs and the worktree after reading the review.
+
+```sh
+python "$D" --root . --require local
+python "$D" --root . --policy "$POLICY" --require review --output "$OUT/review-request.json"
+```
+
+The second command returns exit 2 and `LOCAL_REVIEW_MISSING` before the first decision. Before opening a PR, the signed subject has `pr: null`. Hosted mode can use it for the same project, repository, source branch and commit, target branch and exact base. Add `--pr 7` to bind the decision to that particular PR as well. Hosted mode gets those facts from GitHub. In both cases the record is selected by the SHA-256 of the full source branch ref, so a later decision for the change supersedes the earlier one.
+
+The reviewer checks `review.subject`, inspects that diff and writes the technical findings at the returned `review.evidence_path` in the separate review repository. Run the following there. Set `EXPIRY` to the reviewer's explicit UTC deadline and `REQUEST` to the report from the preceding command.
+
+```sh
+evidence=$(jq -r .review.evidence_path "$REQUEST")
+decision=$(jq -r .review.decision_path "$REQUEST")
+git add -- "$evidence"
+blob=$(git rev-parse ":$evidence")
+jq --arg evidence "$blob" --arg until "$EXPIRY" \
+  '{schema,role:"review",subject:.review.subject,decision:"approved",expires_at:$until,evidence:$evidence}' \
+  "$REQUEST" > "$decision"
+git add -- "$decision"
+git -c gpg.format=ssh -c user.signingkey="$REVIEW_SIGNING_KEY" commit -S -m "Review widget change 7"
+```
+
+Run `--require review` again in the candidate checkout. An eligible signature gives `LOCAL_REVIEW_APPROVED` and exit 0. Its `review.refs` entry names the signer, revision and exact Git blob of the report. To read it offline, pass its `ref` directly to `git -C "$REVIEW_STORE" show`. The development receipt appears separately in `development`. Each local review result has `admit=false`.
+
+To request changes or withdraw approval, the reviewer signs a new decision with `changes_requested` or `withdrawn` and its report. The reader always selects the current policy branch. An expired approval returns `LOCAL_REVIEW_EXPIRED`. A different project, PR, base or head cannot reuse approval. Unsigned records, the wrong signing role, missing or mismatched report bytes and untrusted inputs fail closed. Only an explicit `--hosted` fetches PR and CI facts in this policy. For a merged PR the reader binds the first parent of the actual merge commit as its integration baseline. Integration that rewrites multiple commits and cannot reproduce that baseline requires a fresh review. GitHub review types, QA, business UAT, release authorization and deployment results retain their existing meanings.
+
+```sh
+python "$D" --root . --pr 7 --policy "$FULL_POLICY" --hosted
+# For release, also supply the verified merged artifact, configuration and release-role signers.
+python "$D" --root . --pr 7 --policy "$FULL_POLICY" --hosted --bundle "$BUNDLE" \
+  --config "$CONFIG_VERSION" --signers "$SIGNERS" --require admit
+```
 
 ## A team run
 

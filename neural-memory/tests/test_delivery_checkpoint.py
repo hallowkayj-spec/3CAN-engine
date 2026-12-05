@@ -217,6 +217,168 @@ def lane(tmp_path, monkeypatch):
     return Lane(tmp_path, monkeypatch)
 
 
+@pytest.fixture
+def sign_review(lane):
+    store = lane.folder / "operator-review"
+    store.mkdir()
+
+    def git(*args):
+        return run(["git", "-C", str(store), *args])
+
+    git("init", "-qb", "reviews")
+    git("config", "user.name", "Local reviewer")
+    git("config", "user.email", "review@example.invalid")
+    git("config", "core.autocrlf", "false")
+    git("commit", "--allow-empty", "-qm", "Initialize reviewer-controlled history")
+    key = lane.folder / "review-key"
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)])
+    with lane.signers.open("a", encoding="utf-8") as allowed:
+        allowed.write("review@example.invalid " + key.with_suffix(".pub").read_text().strip() + "\n")
+    lane.policy["local_review"] = {"store": str(store), "branch": "reviews", "signers": str(lane.signers),
+                                   "principal": "review@example.invalid", "project_id": "widget",
+                                   "project_namespace": "widget"}
+    del lane.policy["reviewers"]
+    lane.pr["base"]["sha"] = lane.previous
+    lane.git("update-ref", "refs/remotes/origin/main", lane.previous)
+    lane.git("switch", "-q", "change")
+
+    def sign(decision="approved", *, subject=None, signer=key, **fields):
+        change = hashlib.sha256(b"refs/heads/change").hexdigest()
+        directory = "delivery/reviews/" + change
+        path = store / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "review.md").write_text("Checked input 7 and observed output 21.\n", encoding="utf-8")
+        git("add", "--", directory + "/review.md")
+        record = {"schema": SCHEMA, "role": "review", "decision": decision,
+                  "subject": subject or {"repository": REPO, "project_id": "widget", "project_namespace": "widget",
+                                         "base_branch": "main", "base_sha": lane.previous,
+                                         "head_sha": lane.head, "head_branch": "change", "pr": 7},
+                  "evidence": git("rev-parse", ":" + directory + "/review.md"),
+                  "expires_at": "2099-01-01T00:00:00Z", **fields}
+        save(path / "review.json", record)
+        git("add", "--", directory + "/review.json")
+        opts = ["-c", "gpg.format=ssh", "-c", "user.signingkey=" + str(signer)] if signer else []
+        git(*opts, "commit", "-S" if signer else "--no-gpg-sign", "-qm", decision)
+        return git("rev-parse", "HEAD")
+
+    return sign
+
+
+def test_signed_local_review_offline_and_negative_decisions(lane, sign_review, monkeypatch):
+    def no_hosted(*args, **kwargs):
+        pytest.fail("offline checkpoint requested GitHub")
+
+    monkeypatch.setattr(lane.tool, "github", no_hosted)
+    def read():
+        return lane.cli("--require", "review", release=False)
+
+    assert read()[1]["state"] == "LOCAL_REVIEW_MISSING"
+    revision = sign_review()
+    code, report = read()
+    assert (code, report["state"], report["admit"]) == (0, "LOCAL_REVIEW_APPROVED", False)
+    assert report["review"]["refs"][0]["revision"] == revision
+    assert report["review"]["refs"][0]["ref"] == revision + ":" + report["review"]["evidence_path"]
+    assert lane.cli("--require", "local", release=False)[1]["state"] == "LOCAL_CHECKPOINT_PENDING"
+    assert lane.cli("--require", "admit")[1]["reason"] == "HOSTED_CHECK_REQUIRED"
+    for decision in ("changes_requested", "withdrawn"):
+        sign_review(decision)
+        code, report = read()
+        assert (code, report["state"]) == (2, "LOCAL_REVIEW_" + decision.upper())
+    sign_review(expires_at="2000-01-01T00:00:00Z")
+    assert read()[1]["state"] == "LOCAL_REVIEW_EXPIRED"
+    sign_review(expires_at="2099-01-01")
+    assert read()[1]["reason"] == "REVIEW_EXPIRY_REQUIRED"
+    sign_review(evidence="0" * 40)
+    assert read()[1]["reason"] == "REVIEW_EVIDENCE_MISMATCH"
+    sign_review("changes_requested", signer=lane.folder / "qa-key")
+    assert read()[1]["reason"] == "REVIEW_SIGNATURE_INVALID"
+    sign_review(signer=None)
+    assert read()[1]["reason"] == "REVIEW_SIGNATURE_INVALID"
+
+
+def test_signed_review_binds_project_pr_base_head_and_store(lane, sign_review):
+    sign_review()
+    def read():
+        return lane.cli("--require", "review", release=False)[1]
+
+    subject = read()["review"]["subject"]
+    for key, value in (("repository", "other/widget"), ("project_namespace", "other"), ("project_id", "other"),
+                       ("pr", 8), ("base_branch", "other"), ("base_sha", lane.candidate), ("head_sha", lane.previous),
+                       ("head_branch", "other")):
+        sign_review(subject={**subject, key: value})
+        assert read()["state"] == "LOCAL_REVIEW_STALE"
+    sign_review()
+    lane.git("update-ref", "refs/remotes/origin/main", lane.candidate)
+    assert read()["state"] == "LOCAL_REVIEW_STALE"
+    lane.git("update-ref", "-d", "refs/remotes/origin/main")
+    assert read()["reason"] == "REVIEW_BASE_NOT_CACHED"
+    lane.git("update-ref", "refs/remotes/origin/main", lane.previous)
+    lane.git("commit", "--allow-empty", "-qm", "New candidate")
+    assert read()["state"] == "LOCAL_REVIEW_STALE"
+    lane.policy["local_review"]["store"] = str(lane.root)
+    assert read()["reason"] == "REVIEW_TRUST_INPUT_INSIDE_CANDIDATE"
+    linked = lane.folder / "linked"
+    lane.git("worktree", "add", "--detach", str(linked), lane.head)
+    lane.policy["local_review"]["store"] = str(linked)
+    assert read()["reason"] == "REVIEW_STORE_SHARED_WITH_CANDIDATE"
+
+
+def test_pre_pr_signature_and_explicit_local_base(lane, sign_review):
+    lane.git("update-ref", "-d", "refs/remotes/origin/main")
+    lane.git("branch", "review-base", lane.previous)
+    lane.policy["local_review"]["base_ref"] = "refs/heads/review-base"
+    args = ["--policy", str(lane.folder / "policy.json"), "--require", "review"]
+    _, request = lane.cli(*args, local=True)
+    subject = request["review"]["subject"]
+    assert subject["pr"] is None and subject["base_sha"] == lane.previous and subject["head_branch"] == "change"
+    revision = sign_review(subject=subject)
+    assert lane.cli(*args, local=True)[0] == 0
+    lane.pr.update(merged=False, state="open")
+    _, hosted = lane.cli("--hosted", release=False)
+    assert hosted["state"] == "AWAITING_MERGE" and hosted["review"]["signed_pr"] is None
+    assert hosted["review"]["refs"][0]["revision"] == revision
+    lane.pr["head"]["ref"] = "different-change"
+    assert lane.cli("--hosted", release=False)[1]["state"] == "CHANGE_BLOCKED"
+
+
+@pytest.mark.parametrize("moved", ["head", "base", "dirty"])
+def test_signed_local_review_rechecks_checkout(lane, sign_review, monkeypatch, moved):
+    sign_review()
+    verify = lane.tool.signed_review
+
+    def move_after_verification(*args):
+        review = verify(*args)
+        assert review["passed"]
+        if moved == "head":
+            lane.git("commit", "--allow-empty", "-qm", "Candidate changed during read")
+        elif moved == "base":
+            lane.git("update-ref", "refs/remotes/origin/main", lane.candidate)
+        else:
+            (lane.root / "widget.py").write_text("print(0)\n")
+        return review
+
+    monkeypatch.setattr(lane.tool, "signed_review", move_after_verification)
+    code, report = lane.cli("--require", "review", release=False)
+    assert (code, report["reason"], report["admit"]) == (2, "REVIEW_CHANGED_DURING_READ", False)
+
+
+def test_opted_in_signed_review_with_same_account_and_separate_release(lane, sign_review):
+    sign_review()
+    lane.pr.update(merged=False, state="open")
+    lane.reviews = [{"id": 21, "user": lane.pr["user"], "state": "COMMENTED", "commit_id": lane.head}]
+    _, report = lane.cli("--hosted", release=False)
+    assert report["state"] == "AWAITING_MERGE" and report["review"]["source"] == "signed_local"
+    assert report["review"]["passed"] and not report["admit"]
+    lane.pr["base"]["sha"] = lane.candidate
+    assert lane.cli("--hosted", release=False)[1]["state"] == "CHANGE_BLOCKED"
+    lane.pr.update(merged=True, state="closed")
+    lane.git("switch", "-q", "delivery-records")
+    lane.sign("qa", "passed", tested_in="qa")
+    assert lane.cli("--hosted", "--require", "admit")[1]["state"] == "WAITING_UAT"
+    sign_review("changes_requested")
+    assert lane.cli("--hosted", "--require", "admit")[1]["state"] == "CHANGE_BLOCKED"
+
+
 def test_complete_delivery_and_rollback(lane, capsys):
     states = []
 
